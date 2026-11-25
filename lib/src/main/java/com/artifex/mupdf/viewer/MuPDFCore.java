@@ -312,8 +312,23 @@ public class MuPDFCore
 		}
 	}
 
+	/** 布局画布尺寸（pt）：reflowable 页面画布 = layout 尺寸（固定，不随字号/内容边界变化）。 */
+	public synchronized PointF getLayoutSize() {
+		return new PointF(layoutW, layoutH);
+	}
+
+	/**
+	 * 页面尺寸（pt）。方案 A（P0 修复）：reflowable（epub）返回 layout 画布尺寸——
+	 * 原先返回 page.getBounds()（内容边界 bbox），其宽度随字号 em 重排变化，
+	 * 导致上层「适配屏幕」缩放（PageView mSourceScale / 垂直页高宽比）随字号漂移，
+	 * 表现为「改字号后文档宽度变化」。固定版式（pdf/cbz/xps）仍返回页面 bbox（真实页面尺寸）。
+	 * 该尺寸同时是选区/高亮/书签归一化坐标的基准，与 drawPage 的渲染基准保持一致。
+	 */
 	public synchronized PointF getPageSize(int pageNum) {
 		gotoPage(pageNum);
+		if (reflowable) {
+			return new PointF(layoutW, layoutH);
+		}
 		return new PointF(pageWidth, pageHeight);
 	}
 
@@ -348,9 +363,19 @@ public class MuPDFCore
 
 		float zoom = resolution / 72;
 		Matrix ctm = new Matrix(zoom, zoom);
-		RectI bbox = new RectI(page.getBounds().transform(ctm));
-		float xscale = (float)pageW / (float)(bbox.x1-bbox.x0);
-		float yscale = (float)pageH / (float)(bbox.y1-bbox.y0);
+		float xscale;
+		float yscale;
+		if (reflowable) {
+			// 方案 A（P0 修复）：以 layout 画布为缩放基准——内容在 (0,0,layoutW,layoutH)
+			// 画布内等比渲染。原按 page.getBounds()（内容 bbox）拉伸，字号变化后 bbox
+			// 宽高比改变会导致内容非等比变形（图文混排页尤甚）且页宽随字号漂移。
+			xscale = (float)pageW / (float)(layoutW * zoom);
+			yscale = (float)pageH / (float)(layoutH * zoom);
+		} else {
+			RectI bbox = new RectI(page.getBounds().transform(ctm));
+			xscale = (float)pageW / (float)(bbox.x1-bbox.x0);
+			yscale = (float)pageH / (float)(bbox.y1-bbox.y0);
+		}
 		ctm.scale(xscale, yscale);
 
 		AndroidDrawDevice dev = new AndroidDrawDevice(bm, patchX, patchY);
@@ -538,12 +563,35 @@ public class MuPDFCore
 		return index;
 	}
 
-	/** 字符区间 → TextSelection（quads + 文本） */
+	/** 诊断：quad 左上/右下坐标字符串 */
+	private static String quadDebug(Quad q) {
+		return "[" + q.ul_x + "," + q.ul_y + "]-[" + q.lr_x + "," + q.lr_y + "]";
+	}
+
+	/** 词间空格判定阈值：同行相邻字符水平间距超过字高的该比例视为一个空格 */
+	private static final float SPACE_GAP_RATIO = 0.25f;
+
+	/**
+	 * 字符区间 → TextSelection（quads + 文本）。
+	 * M16 遗留修复：fitz 的 onChar 不为空格字符回调，逐字拼接会丢失英文词间空格（影响 TTS 朗读 /
+	 * 摘录显示）——按相邻字符**间距**推断空格：同行（垂直重叠）且水平间距 > 字高 25% 时补一个空格。
+	 */
 	private static TextSelection slice(TextStructure ts, int lo, int hi) {
 		Quad[] sel = new Quad[hi - lo + 1];
 		StringBuilder sb = new StringBuilder();
 		for (int i = lo; i <= hi; i++) {
-			sel[i - lo] = ts.quads.get(i);
+			Quad q = ts.quads.get(i);
+			if (i > lo) {
+				Quad prev = ts.quads.get(i - 1);
+				float size = Math.abs(prev.ll_y - prev.ul_y);
+				boolean sameLine = size > 0f && Math.abs(q.ul_y - prev.ul_y) < size * 0.5f;
+				if (sameLine) {
+					float gap = Math.min(q.ul_x, q.ll_x) - Math.max(prev.ur_x, prev.lr_x);
+					if (gap > size * SPACE_GAP_RATIO)
+						sb.append(' ');
+				}
+			}
+			sel[i - lo] = q;
 			sb.appendCodePoint(ts.codes.get(i).intValue());
 		}
 		return new TextSelection(sel, sb.toString());
@@ -616,10 +664,13 @@ public class MuPDFCore
 	 * M16：按文本指纹在当前页查找高亮 quad（跨字号/跨排版重建用）。
 	 *
 	 * 只做 Java 层字符串匹配：fitz 1.28.2 的 StructuredText.search 真机 JNI 崩溃
-	 * （M12 S0 已证）。空白（空格/tab/换行）归一化为单空格后匹配；
-	 * 多处命中时用 pre/post 上下文消歧，仍歧义取首个。未命中返回空数组。
+	 * （M12 S0 已证）。页文本与指纹统一删除全部空白后匹配（squash 空间）。
+	 * 多处命中时优先 pre/post 上下文消歧；仍有歧义时取「归一化位置最接近 (hintX, hintY)」
+	 * 的一处——本书每段文本完全相同，纯文本无法区分，位置提示是唯一可靠消歧手段（真机实证）。
+	 * 未命中返回空数组。
 	 */
-	public synchronized Quad[] findTextQuads(int pageNum, String quote, String pre, String post) {
+	public synchronized Quad[] findTextQuads(int pageNum, String quote, String pre, String post,
+			float hintX, float hintY) {
 		gotoPage(pageNum);
 		if (page == null || quote == null)
 			return new Quad[0];
@@ -641,16 +692,34 @@ public class MuPDFCore
 		String needle = squashWhitespace(quote);
 		if (needle.isEmpty() || hay.isEmpty())
 			return new Quad[0];
+		// M16：只用 quote 匹配 + 位置提示消歧。pre/post 组合匹配不可用——本书每段文本
+		// 完全相同（同一段落的 pre+quote+post 组合重复出现），indexOf 只会命中第一处
+		// （真机实证：高亮被画到页面第一处同文，而非用户选中的位置）。
 		int start = -1;
-		if (pre != null && !pre.isEmpty() && post != null && !post.isEmpty()) {
-			String preN = squashWhitespace(pre);
-			String postN = squashWhitespace(post);
-			int at = hay.indexOf(preN + needle + postN);
-			if (at >= 0)
-				start = at + preN.length();
+		{
+			float pw = Math.max(1f, pageWidth);
+			float ph = Math.max(1f, pageHeight);
+			int from = 0;
+			int budget = 64;
+			int hits = 0;
+			float bestScore = Float.MAX_VALUE;
+			while (budget-- > 0) {
+				int idx = hay.indexOf(needle, from);
+				if (idx < 0)
+					break;
+				hits++;
+				Quad q0 = ts.quads.get(map.get(idx));
+				float score = Math.abs(q0.ul_x / pw - hintX) + Math.abs(q0.ul_y / ph - hintY);
+				if (score < bestScore) {
+					bestScore = score;
+					start = idx;
+				}
+				from = idx + 1;
+			}
+			// hint 无效（0,0，旧版锚点）且页内多处命中：无法可靠定位 → 不绘制（宁可缺不可错位）
+			if (hintX <= 0f && hintY <= 0f && hits > 1)
+				return new Quad[0];
 		}
-		if (start < 0)
-			start = hay.indexOf(needle);
 		if (start < 0) {
 			android.util.Log.i("MuPDFCore", "findTextQuads miss: page=" + pageNum + " hayLen=" + hay.length()
 					+ " needle=[" + needle + "] hayHead=["
@@ -696,21 +765,32 @@ public class MuPDFCore
 		return sb.toString();
 	}
 
-	/** 点 → 字符索引：优先命中的字符 quad，否则距字符中心最近 */
+	/**
+	 * 点 → 字符索引（M16 修复跨行误选）：① quad 精确命中优先；② 未命中时**行优先**——
+	 * 先找垂直距离最近的行（字高 50% 内视为同行），再在该行内找水平最近的字符。
+	 * 原「全局最近中心」在行间缝隙 / 行尾空白处会选到相邻行的字符（真机实证：选区跨行错位，
+	 * 用户按住的不是被选中的）。
+	 */
 	private static int indexOfPoint(List<Quad> quads, float x, float y) {
 		for (int i = 0; i < quads.size(); i++) {
 			if (quads.get(i).contains(x, y))
 				return i;
 		}
+		// 垂直距离优先加权：dy=0（同一行垂直范围内）的字符才按水平距离比较；
+		// 跨行字符 dy>0，乘 1000 权重后在数值上被压制（行高约 10pt，水平距离 < 行宽）。
 		int best = 0;
-		float bestD = Float.MAX_VALUE;
+		float bestScore = Float.MAX_VALUE;
 		for (int i = 0; i < quads.size(); i++) {
 			Quad q = quads.get(i);
-			float cx = (q.ul_x + q.lr_x) / 2f;
-			float cy = (q.ul_y + q.lr_y) / 2f;
-			float d = (cx - x) * (cx - x) + (cy - y) * (cy - y);
-			if (d < bestD) {
-				bestD = d;
+			float top = Math.min(q.ul_y, q.ur_y);
+			float bottom = Math.max(q.ll_y, q.lr_y);
+			float left = Math.min(Math.min(q.ul_x, q.ur_x), Math.min(q.ll_x, q.lr_x));
+			float right = Math.max(Math.max(q.ul_x, q.ur_x), Math.max(q.ll_x, q.lr_x));
+			float dy = (y < top) ? top - y : (y > bottom) ? y - bottom : 0f;
+			float dx = (x < left) ? left - x : (x > right) ? x - right : 0f;
+			float score = dy * 1000f + dx;
+			if (score < bestScore) {
+				bestScore = score;
 				best = i;
 			}
 		}
