@@ -59,6 +59,10 @@ public class ReaderView
 	private boolean           mUserInteracting;  // Whether the user is interacting
 	private boolean           mScaling;    // Whether the user is currently pinch zooming
 	private float             mScale     = 1.0f;
+	/* MyReader M15: default zoom factor (multiple over fit-to-view).
+	 * refresh() resets the pinch zoom to this factor instead of hardcoded 1.0,
+	 * so a user-chosen default zoom survives rotation / size changes. */
+	private float             mDefaultScale = 1.0f;
 	private int               mXScroll;    // Scroll amounts recorded from events.
 	private int               mYScroll;    // and then accounted for in onLayout
 	private GestureDetector mGestureDetector;
@@ -338,10 +342,19 @@ public class ReaderView
 			mapper.applyToView(mChildViews.valueAt(i));
 	}
 
+	/** MyReader M15: set the default zoom factor (>= 1.0, multiple over fit-to-view). Applies
+	 *  immediately (mScale reset + requestLayout, same path as pinch zoom) and becomes the
+	 *  reset target of refresh(). */
+	public void setDefaultScale(float scale) {
+		mDefaultScale = Math.max(1.0f, scale);
+		mScale = mDefaultScale;
+		requestLayout();
+	}
+
 	public void refresh() {
 		mResetLayout = true;
 
-		mScale = 1.0f;
+		mScale = mDefaultScale;
 		mXScroll = mYScroll = 0;
 
 		/* All page views need recreating since both page and screen has changed size,
