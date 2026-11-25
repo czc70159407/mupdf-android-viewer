@@ -235,6 +235,9 @@ public class MuPDFCore
 				pageCount = doc.countPages();
 				chapterOfPage = null;
 				chapterOfPageCount = -1;
+				// M16：重排后页字符结构缓存必须失效（否则按旧排版文本匹配高亮，跨字号必失败）
+				textStructure = null;
+				textStructurePage = -1;
 				outline = null;
 				try {
 					outline = doc.loadOutline();
@@ -265,6 +268,8 @@ public class MuPDFCore
 					offset = range[1] - 1;
 				return range[0] + offset;
 			} catch (Exception ex) {
+				// MyReader M15：重排失败不得静默——带排版参数记日志（「切字号页面无变化」类问题的唯一诊断线索）
+				Log.w("MuPDFCore", "layout(" + layoutW + "x" + layoutH + " em=" + layoutEM + ") failed: " + ex);
 				return clampPage(oldPage);
 			}
 		}
@@ -605,6 +610,90 @@ public class MuPDFCore
 			if (st != null)
 				st.destroy();
 		}
+	}
+
+	/**
+	 * M16：按文本指纹在当前页查找高亮 quad（跨字号/跨排版重建用）。
+	 *
+	 * 只做 Java 层字符串匹配：fitz 1.28.2 的 StructuredText.search 真机 JNI 崩溃
+	 * （M12 S0 已证）。空白（空格/tab/换行）归一化为单空格后匹配；
+	 * 多处命中时用 pre/post 上下文消歧，仍歧义取首个。未命中返回空数组。
+	 */
+	public synchronized Quad[] findTextQuads(int pageNum, String quote, String pre, String post) {
+		gotoPage(pageNum);
+		if (page == null || quote == null)
+			return new Quad[0];
+		TextStructure ts = getTextStructure(pageNum);
+		if (ts == null || ts.quads.isEmpty())
+			return new Quad[0];
+		// M16：空白不敏感——fitz 字符流的空白输出不稳定（真机实证：同一文档 EM10/EM6 排版下
+		// 「有无空格」不同），页文本与指纹统一删除全部空白后比较（squash 空间）
+		StringBuilder sb = new StringBuilder();
+		ArrayList<Integer> map = new ArrayList<Integer>();
+		for (int i = 0; i < ts.codes.size(); i++) {
+			int cp = ts.codes.get(i);
+			if (Character.isWhitespace(cp) || Character.isSpaceChar(cp))
+				continue;
+			sb.appendCodePoint(cp);
+			map.add(i);
+		}
+		String hay = sb.toString();
+		String needle = squashWhitespace(quote);
+		if (needle.isEmpty() || hay.isEmpty())
+			return new Quad[0];
+		int start = -1;
+		if (pre != null && !pre.isEmpty() && post != null && !post.isEmpty()) {
+			String preN = squashWhitespace(pre);
+			String postN = squashWhitespace(post);
+			int at = hay.indexOf(preN + needle + postN);
+			if (at >= 0)
+				start = at + preN.length();
+		}
+		if (start < 0)
+			start = hay.indexOf(needle);
+		if (start < 0) {
+			android.util.Log.i("MuPDFCore", "findTextQuads miss: page=" + pageNum + " hayLen=" + hay.length()
+					+ " needle=[" + needle + "] hayHead=["
+					+ hay.substring(0, Math.min(100, hay.length())) + "]");
+			return new Quad[0];
+		}
+		int endN = Math.min(hay.length() - 1, start + needle.length() - 1);
+		int rawStart = map.get(start);
+		int rawEnd = map.get(endN);
+		ArrayList<Quad> out = new ArrayList<Quad>();
+		for (int i = rawStart; i <= rawEnd && i < ts.quads.size(); i++)
+			out.add(ts.quads.get(i));
+		return out.toArray(new Quad[0]);
+	}
+
+	/** 页文本（删除全部空白；M16 创建锚点提取前后文，与 findTextQuads 同一 squash 空间） */
+	public synchronized String pageText(int pageNum) {
+		gotoPage(pageNum);
+		TextStructure ts = getTextStructure(pageNum);
+		if (ts == null)
+			return "";
+		StringBuilder sb = new StringBuilder();
+		for (int i = 0; i < ts.codes.size(); i++) {
+			int cp = ts.codes.get(i);
+			if (Character.isWhitespace(cp) || Character.isSpaceChar(cp))
+				continue;
+			sb.appendCodePoint(cp);
+		}
+		return sb.toString();
+	}
+
+	/** 删除全部空白（M16 空白不敏感匹配） */
+	private static String squashWhitespace(String s) {
+		if (s == null)
+			return "";
+		StringBuilder sb = new StringBuilder();
+		for (int i = 0; i < s.length(); i++) {
+			char c = s.charAt(i);
+			if (Character.isWhitespace(c) || Character.isSpaceChar(c))
+				continue;
+			sb.append(c);
+		}
+		return sb.toString();
 	}
 
 	/** 点 → 字符索引：优先命中的字符 quad，否则距字符中心最近 */
