@@ -36,6 +36,9 @@ public class MuPDFCore
 	private final int MAXIMUM_OUTLINE_ITEMS = 1000;
 	private final int MAXIMUM_OUTLINE_DEPTH = 4;
 
+	/** reflowable 页面固定边距（pt）：物理单位，跨字号/跨 DPI 恒定，保证行宽不随字号漂移（P0 行宽修复） */
+	private static final int REFLOW_MARGIN_PT = 16;
+
 	private int resolution;
 	private Document doc;
 	private Outline[] outline;
@@ -229,6 +232,15 @@ public class MuPDFCore
 				if (loc != null) {
 					int[] before = chapterRange(loc[0]);
 					oldChapterPages = (before != null) ? before[1] : -1;
+				}
+				// P0 行宽修复：MuPDF 默认 CSS 的 body 边距为 3em（随字号缩放），导致
+				// 「行宽 = 页宽 - 6em」随字号变化。覆盖为固定 pt 边距后行宽稳定。
+				if (reflowable) {
+					try {
+						doc.style(false, "@page { margin: " + REFLOW_MARGIN_PT + "pt; } body { padding: 0; margin: 0; }");
+					} catch (Exception ex) {
+						Log.w("MuPDFCore", "style() failed: " + ex);
+					}
 				}
 				doc.layout(layoutW, layoutH, layoutEM);
 				currentPage = -1;
