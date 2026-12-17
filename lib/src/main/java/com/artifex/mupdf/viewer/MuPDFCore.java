@@ -523,7 +523,16 @@ public class MuPDFCore
 			return null;
 		int i0 = indexOfPoint(ts.quads, x0, y0);
 		int i1 = indexOfPoint(ts.quads, x1, y1);
-		return slice(ts, Math.min(i0, i1), Math.max(i0, i1));
+		int lo = Math.min(i0, i1);
+		int hi = Math.max(i0, i1);
+		// M17：端点向阅读方向吸附非空白（起点向右、终点向左），保证 quads 与 text 一致且无前导/尾随空格
+		int trimmedLo = skipToNonSpace(ts.codes, lo, +1);
+		int trimmedHi = skipToNonSpace(ts.codes, hi, -1);
+		if (trimmedLo <= trimmedHi) {
+			lo = trimmedLo;
+			hi = trimmedHi;
+		}
+		return slice(ts, lo, hi);
 	}
 
 	/**
@@ -575,6 +584,19 @@ public class MuPDFCore
 		return index;
 	}
 
+	/** M17：单向吸附最近非空白字符。dir=+1 向右（阅读方向），dir=-1 向左；方向内无非空白则回退原索引 */
+	private static int skipToNonSpace(List<Integer> codes, int index, int dir) {
+		if (index < 0 || index >= codes.size())
+			return index;
+		int i = index;
+		while (i >= 0 && i < codes.size()) {
+			if (!Character.isWhitespace(codes.get(i).intValue()))
+				return i;
+			i += dir;
+		}
+		return index;
+	}
+
 	/** 诊断：quad 左上/右下坐标字符串 */
 	private static String quadDebug(Quad q) {
 		return "[" + q.ul_x + "," + q.ul_y + "]-[" + q.lr_x + "," + q.lr_y + "]";
@@ -585,8 +607,9 @@ public class MuPDFCore
 
 	/**
 	 * 字符区间 → TextSelection（quads + 文本）。
-	 * M16 遗留修复：fitz 的 onChar 不为空格字符回调，逐字拼接会丢失英文词间空格（影响 TTS 朗读 /
-	 * 摘录显示）——按相邻字符**间距**推断空格：同行（垂直重叠）且水平间距 > 字高 25% 时补一个空格。
+	 * M17 S0 实测：fitz onChar 正常回调空格字符（c=32）、相邻字符 gap≈0，词间空格由空格字符本身表示；
+	 * 原 M16 的 gap 推断（SPACE_GAP_RATIO）因 gap≈0 永不触发（无害但无效），保留不动。
+	 * 跨行处（!sameLine）补 '\n' 消除行尾词与行首词粘连。
 	 */
 	private static TextSelection slice(TextStructure ts, int lo, int hi) {
 		Quad[] sel = new Quad[hi - lo + 1];
@@ -601,6 +624,9 @@ public class MuPDFCore
 					float gap = Math.min(q.ul_x, q.ll_x) - Math.max(prev.ur_x, prev.lr_x);
 					if (gap > size * SPACE_GAP_RATIO)
 						sb.append(' ');
+				} else if (size > 0f) {
+					// M17：跨行处补换行，消除行尾词与行首词粘连
+					sb.append('\n');
 				}
 			}
 			sel[i - lo] = q;
